@@ -1,0 +1,87 @@
+name: 'TechBurger Profile Site'
+description: >-
+  Downloads your static TechBurger profile site (public profile, skills,
+  certifications, education, articles and every public stack with its
+  diagram) and deploys it to GitHub Pages. See docs/integrations/github-pages-site.md.
+author: 'TechBurger'
+branding:
+  icon: 'globe'
+  color: 'orange'
+
+inputs:
+  user-slug:
+    description: 'Your public TechBurger profile slug (the part after /users/ in your profile URL)'
+    required: true
+  base-url:
+    description: 'TechBurger deployment base URL'
+    required: false
+    default: 'https://techburger.app'
+  max-size-mb:
+    description: 'Reject bundles larger than this many megabytes'
+    required: false
+    default: '5'
+
+outputs:
+  page-url:
+    description: 'URL of the deployed GitHub Pages site'
+    value: ${{ steps.deploy.outputs.page_url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download site bundle
+      shell: bash
+      env:
+        SLUG: ${{ inputs.user-slug }}
+        BASE_URL: ${{ inputs.base-url }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$ ]]; then
+          echo "::error::user-slug must contain only letters, digits, '-' or '_'."
+          exit 1
+        fi
+        if ! [[ "$BASE_URL" =~ ^https?:// ]]; then
+          echo "::error::base-url must start with http:// or https://"
+          exit 1
+        fi
+        # Fail the job on download errors so the previous Pages deployment stays live.
+        if ! curl -fsSL --retry 3 --retry-delay 5 --max-time 60 \
+            "${BASE_URL%/}/api/v1/users/${SLUG}/site.zip" -o "$RUNNER_TEMP/techburger-site.zip"; then
+          echo "::error::Could not download the TechBurger site bundle. Is the profile public? The previous deployment was left unchanged."
+          exit 1
+        fi
+
+    - name: Validate and extract bundle
+      shell: bash
+      env:
+        MAX_MB: ${{ inputs.max-size-mb }}
+      run: |
+        set -euo pipefail
+        zip="$RUNNER_TEMP/techburger-site.zip"
+        out="$RUNNER_TEMP/techburger-site"
+        size=$(stat -c %s "$zip")
+        if [ "$size" -gt $(( MAX_MB * 1024 * 1024 )) ]; then
+          echo "::error::Bundle is ${size} bytes, larger than ${MAX_MB} MB."
+          exit 1
+        fi
+        entries=$(unzip -Z1 "$zip")
+        if echo "$entries" | grep -Eq '(^/|(^|/)\.\.(/|$)|\\)'; then
+          echo "::error::Bundle contains unsafe paths; refusing to deploy."
+          exit 1
+        fi
+        if ! echo "$entries" | grep -qx 'index.html'; then
+          echo "::error::Bundle has no index.html; refusing to deploy."
+          exit 1
+        fi
+        rm -rf "$out" && mkdir -p "$out"
+        unzip -q "$zip" -d "$out"
+        echo "Extracted $(echo "$entries" | wc -l) files."
+
+    - name: Upload Pages artifact
+      uses: actions/upload-pages-artifact@v3
+      with:
+        path: ${{ runner.temp }}/techburger-site
+
+    - name: Deploy to GitHub Pages
+      id: deploy
+      uses: actions/deploy-pages@v4
